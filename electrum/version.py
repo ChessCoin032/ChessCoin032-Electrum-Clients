@@ -1,21 +1,32 @@
-from sys import platform as _platform
+import os as _os
+import sys as _sys
 
-ELECTRUM_APP_VERSION = '1.0.2'
+# ChessCoin Electrum (based on upstream Electrum 4.8.2).
+# As in 1.0.x, the 4th number identifies the platform build.
+ELECTRUM_APP_VERSION = '1.0.3'
+ELECTRUM_VERSION_WINDOWS = ELECTRUM_APP_VERSION + '.1'
+ELECTRUM_VERSION_LINUX = ELECTRUM_APP_VERSION + '.2'
+ELECTRUM_VERSION_MACOS = ELECTRUM_APP_VERSION + '.3'
+ELECTRUM_VERSION_ANDROID = ELECTRUM_APP_VERSION + '.4'
+APK_VERSION = ELECTRUM_VERSION_ANDROID
 
-if _platform == "linux" or _platform == "linux2":
-    ELECTRUM_VERSION = '1.0.2.2'
-elif _platform == "darwin":
-    ELECTRUM_VERSION = '1.0.2.3'
-elif _platform == "win32":
-    ELECTRUM_VERSION = '1.0.2.1'
-elif _platform == "win64":
-    ELECTRUM_VERSION = '1.0.2.1'
-else:
-    ELECTRUM_VERSION = '1.0.2.4'
 
-APK_VERSION = '1.0.2.4'        # read by buildozer.spec
+def _platform_version() -> str:
+    if 'ANDROID_DATA' in _os.environ:
+        return ELECTRUM_VERSION_ANDROID
+    if _sys.platform == 'win32':
+        return ELECTRUM_VERSION_WINDOWS
+    if _sys.platform == 'darwin':
+        return ELECTRUM_VERSION_MACOS
+    if _sys.platform.startswith('linux'):
+        return ELECTRUM_VERSION_LINUX
+    return ELECTRUM_VERSION_ANDROID  # other platforms (as in 1.0.x)
 
-PROTOCOL_VERSION = '1.4'     # protocol version requested
+
+ELECTRUM_VERSION = _platform_version()  # version of the running app, e.g. 1.0.3.1 on Windows
+
+PROTOCOL_VERSION_MIN = '1.4'     # electrum protocol
+PROTOCOL_VERSION_MAX = '1.6'
 
 # The hash of the mnemonic seed must begin with this
 SEED_PREFIX        = '01'      # Standard wallet
@@ -33,4 +44,4 @@ def seed_prefix(seed_type):
         return SEED_PREFIX_2FA
     elif seed_type == '2fa_segwit':
         return SEED_PREFIX_2FA_SW
-    raise Exception(f"unknown seed_type: {seed_type}")
+    raise Exception(f"unknown seed_type: {seed_type!r}")

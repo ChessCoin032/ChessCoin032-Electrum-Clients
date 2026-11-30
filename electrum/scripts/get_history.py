@@ -12,7 +12,7 @@ from electrum.simple_config import SimpleConfig
 try:
     addr = sys.argv[1]
 except Exception:
-    print("usage: get_history <chesscoin_address>")
+    print("usage: get_history <bitcoin_address>")
     sys.exit(1)
 
 config = SimpleConfig()
@@ -31,3 +31,5 @@ async def f():
         stopping_fut.set_result(1)
 
 asyncio.run_coroutine_threadsafe(f(), loop)
+while loop_thread.is_alive():
+    loop_thread.join(1)

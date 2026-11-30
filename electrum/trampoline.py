@@ -1,57 +1,41 @@
+# Copyright (C) 2021-2026 The Electrum developers
+# Distributed under the MIT software license, see the accompanying
+# file LICENCE or http://www.opensource.org/licenses/mit-license.php
+#
+# To understand the intricacies of inner/outer onions and what values they contain,
+# see t-bast's magnificent ASCII drawings:
+# - end-to-end trampoline payments (ref https://github.com/lightning/bolts/pull/829)
+#       https://github.com/lightning/bolts/blob/bc7a1a0bc97b2293e7f43dd8a06529e5fdcf7cd2/proposals/trampoline.md?plain=1#L609
+# - pay-to-legacy payments:
+#       https://github.com/ACINQ/eclair/blob/407b330f0405e8766fdc2dbcd701982f37e5c489/eclair-core/src/main/scala/fr/acinq/eclair/wire/Onion.scala#L88
+
+import io
 import os
-import bitstring
 import random
+import dataclasses
+from fractions import Fraction
+from typing import Mapping, Tuple, Optional, List, Iterable, Sequence, Set, Any, TYPE_CHECKING
+from types import MappingProxyType
 
-from typing import Mapping, DefaultDict
+import electrum_ecc as ecc
 
-from .logging import get_logger, Logger
-from .lnutil import LnFeatures
-from .lnonion import calc_hops_data_for_payment, new_onion_packet
-from .lnrouter import RouteEdge, TrampolineEdge, LNPaymentRoute, is_route_sane_to_use
-from .lnutil import NoPathFound, LNPeerAddr
+from .lnutil import LnFeatures, PaymentFeeBudget, FeeBudgetExceeded
+from .lnonion import (
+    calc_hops_data_for_payment, new_onion_packet, OnionPacket
+)
+from .lnrouter import TrampolineEdge, is_route_within_budget, LNPaymentTRoute
+from .lnutil import NoPathFound
+from .lntransport import LNPeerAddr
 from . import constants
+from .logging import get_logger
+from .util import random_shuffled_copy
+from . import crandom
+
+if TYPE_CHECKING:
+    from .lnchannel import Channel
 
 
 _logger = get_logger(__name__)
-
-# trampoline nodes are supposed to advertise their fee and cltv in node_update message
-TRAMPOLINE_FEES = [
-    {
-        'fee_base_msat': 0,
-        'fee_proportional_millionths': 0,
-        'cltv_expiry_delta': 576,
-    },
-    {
-        'fee_base_msat': 1000,
-        'fee_proportional_millionths': 100,
-        'cltv_expiry_delta': 576,
-    },
-    {
-        'fee_base_msat': 3000,
-        'fee_proportional_millionths': 100,
-        'cltv_expiry_delta': 576,
-    },
-    {
-        'fee_base_msat': 5000,
-        'fee_proportional_millionths': 500,
-        'cltv_expiry_delta': 576,
-    },
-    {
-        'fee_base_msat': 7000,
-        'fee_proportional_millionths': 1000,
-        'cltv_expiry_delta': 576,
-    },
-    {
-        'fee_base_msat': 12000,
-        'fee_proportional_millionths': 3000,
-        'cltv_expiry_delta': 576,
-    },
-    {
-        'fee_base_msat': 100000,
-        'fee_proportional_millionths': 3000,
-        'cltv_expiry_delta': 576,
-    },
-]
 
 # hardcoded list
 # TODO for some pubkeys, there are multiple network addresses we could try
@@ -63,63 +47,131 @@ TRAMPOLINE_NODES_MAINNET = {
 
 TRAMPOLINE_NODES_TESTNET = {
     'endurance': LNPeerAddr(host='34.250.234.192', port=9735, pubkey=bytes.fromhex('03933884aaf1d6b108397e5efe5c86bcf2d8ca8d2f700eda99db9214fc2712b134')),
+    'Electrum trampoline': LNPeerAddr(host='lightning.electrum.org', port=9739, pubkey=bytes.fromhex('02bf82e22f99dcd7ac1de4aad5152ce48f0694c46ec582567f379e0adbf81e2d0f')),
 }
 
+TRAMPOLINE_NODES_TESTNET4 = {}
+
 TRAMPOLINE_NODES_SIGNET = {
-    'lnd wakiyamap.dev': LNPeerAddr(host='signet-electrumx.wakiyamap.dev', port=9735, pubkey=bytes.fromhex('02dadf6c28f3284d591cd2a4189d1530c1ff82c07059ebea150a33ab76e7364b4a')),
     'eclair wakiyamap.dev': LNPeerAddr(host='signet-eclair.wakiyamap.dev', port=9735, pubkey=bytes.fromhex('0271cf3881e6eadad960f47125434342e57e65b98a78afa99f9b4191c02dd7ab3b')),
 }
 
 _TRAMPOLINE_NODES_UNITTESTS = {}  # used in unit tests
 
+TRAMPOLINE_HOPS_MAX_DATA_SIZE = 500
+LAZY_TRAMPOLINE_MAGIC = b'lazy'
+LAZY_TRAMPOLINE_VERSION = b'\x00'
+
+def encode_next_trampolines(trampoline_channels: Iterable['Channel']) -> bytes:
+    s = LAZY_TRAMPOLINE_MAGIC + LAZY_TRAMPOLINE_VERSION
+    # max 5 channels because of onion error size limit
+    for chan in list(trampoline_channels)[:5]:
+        s += chan.node_id
+        s += int.to_bytes(chan.forwarding_fee_base_msat, length=4, byteorder="big", signed=False)
+        s += int.to_bytes(chan.forwarding_fee_proportional_millionths, length=4, byteorder="big", signed=False)
+        s += int.to_bytes(chan.forwarding_cltv_delta, length=2, byteorder="big", signed=False)
+    return s
+
+def decode_next_trampolines(data: bytes) -> dict:
+    with io.BytesIO(bytes(data)) as s:
+        magic = s.read(4)
+        if magic != LAZY_TRAMPOLINE_MAGIC:
+            return {}
+        version = s.read(1)
+        if version != LAZY_TRAMPOLINE_VERSION:
+            return {}
+        next_trampolines = {}
+        while True:
+            node_id = s.read(33)
+            feebase = s.read(4)
+            feerate = s.read(4)
+            cltv = s.read(2)
+            if len(cltv) != 2:
+                break  # EOF
+            feebase = int.from_bytes(feebase, byteorder="big")
+            feerate = int.from_bytes(feerate, byteorder="big")
+            cltv = int.from_bytes(cltv, byteorder="big")
+            # check that node_id is a valid point
+            try:
+                ecc.ECPubkey(node_id)
+            except ecc.InvalidECPointException:
+                continue
+            next_trampolines[node_id] = (feebase, feerate, cltv)
+        return next_trampolines
+
+
 def hardcoded_trampoline_nodes() -> Mapping[str, LNPeerAddr]:
-    nodes = {}
-    if constants.net.NET_NAME == "mainnet":
-        nodes.update(TRAMPOLINE_NODES_MAINNET)
+    if _TRAMPOLINE_NODES_UNITTESTS:
+        return _TRAMPOLINE_NODES_UNITTESTS
+    elif constants.net.NET_NAME == "mainnet":
+        return TRAMPOLINE_NODES_MAINNET
     elif constants.net.NET_NAME == "testnet":
-        nodes.update(TRAMPOLINE_NODES_TESTNET)
+        return TRAMPOLINE_NODES_TESTNET
+    elif constants.net.NET_NAME == "testnet4":
+        return TRAMPOLINE_NODES_TESTNET4
     elif constants.net.NET_NAME == "signet":
-        nodes.update(TRAMPOLINE_NODES_SIGNET)
-    nodes.update(_TRAMPOLINE_NODES_UNITTESTS)
-    return nodes
+        return TRAMPOLINE_NODES_SIGNET
+    else:
+        return {}
+
 
 def trampolines_by_id():
     return dict([(x.pubkey, x) for x in hardcoded_trampoline_nodes().values()])
 
+
 def is_hardcoded_trampoline(node_id: bytes) -> bool:
     return node_id in trampolines_by_id()
 
-def encode_routing_info(r_tags):
-    result = bitstring.BitArray()
+
+def encode_routing_info(r_tags: Sequence[Sequence[Sequence[Any]]]) -> List[bytes]:
+    routes = []
     for route in r_tags:
-        result.append(bitstring.pack('uint:8', len(route)))
+        result = bytes([len(route)])
         for step in route:
-            pubkey, channel, feebase, feerate, cltv = step
-            result.append(bitstring.BitArray(pubkey) + bitstring.BitArray(channel) + bitstring.pack('intbe:32', feebase) + bitstring.pack('intbe:32', feerate) + bitstring.pack('intbe:16', cltv))
-    return result.tobytes()
+            pubkey, scid, feebase, feerate, cltv = step
+            result += pubkey
+            result += scid
+            result += int.to_bytes(feebase, length=4, byteorder="big", signed=False)
+            result += int.to_bytes(feerate, length=4, byteorder="big", signed=False)
+            result += int.to_bytes(cltv, length=2, byteorder="big", signed=False)
+        routes.append(result)
+    return routes
 
 
-def create_trampoline_route(
-        *,
-        amount_msat:int,
-        min_cltv_expiry:int,
-        invoice_pubkey:bytes,
-        invoice_features:int,
-        my_pubkey: bytes,
-        trampoline_node_id: bytes,  # the first trampoline in the path; which we are directly connected to
-        r_tags,
-        trampoline_fee_levels: DefaultDict[bytes, int],
-        use_two_trampolines: bool) -> LNPaymentRoute:
+def decode_routing_info(rinfo: bytes) -> Sequence[Sequence[Sequence[Any]]]:
+    if not rinfo:
+        return []
+    r_tags = []
+    with io.BytesIO(bytes(rinfo)) as s:
+        while True:
+            route = []
+            route_len = s.read(1)
+            if not route_len:
+                break
+            for step in range(route_len[0]):
+                pubkey = s.read(33)
+                scid = s.read(8)
+                feebase = int.from_bytes(s.read(4), byteorder="big")
+                feerate = int.from_bytes(s.read(4), byteorder="big")
+                cltv = int.from_bytes(s.read(2), byteorder="big")
+                route.append((pubkey, scid, feebase, feerate, cltv))
+            r_tags.append(route)
+    return r_tags
 
-    # figure out whether we can use end-to-end trampoline, or fallback to pay-to-legacy
-    is_legacy = True
-    r_tag_chosen_for_e2e_trampoline = None
+
+def is_legacy_relay(invoice_features, r_tags) -> Tuple[bool, Set[bytes]]:
+    """Returns if we deal with a legacy payment and the list of trampoline pubkeys in the invoice.
+    """
     invoice_features = LnFeatures(invoice_features)
-    if (invoice_features.supports(LnFeatures.OPTION_TRAMPOLINE_ROUTING_OPT)
-            or invoice_features.supports(LnFeatures.OPTION_TRAMPOLINE_ROUTING_OPT_ECLAIR)):
-        if not r_tags:  # presumably the recipient has public channels
-            is_legacy = False
-            pubkey = trampoline_node_id
+    # trampoline-supporting wallets:
+    if invoice_features.supports(LnFeatures.OPTION_TRAMPOLINE_ROUTING_OPT_ECLAIR)\
+       or invoice_features.supports(LnFeatures.OPTION_TRAMPOLINE_ROUTING_OPT_ELECTRUM):
+        # If there are no r_tags (routing hints) included, the wallet doesn't have
+        # private channels and is probably directly connected to a trampoline node.
+        # Any trampoline node should be able to figure out a path to the receiver and
+        # we can use an e2e payment.
+        if not r_tags:
+            return False, set()
         else:
             # - We choose one routing hint at random, and
             #   use end-to-end trampoline if that node is a trampoline-forwarder (TF).
@@ -129,173 +181,320 @@ def create_trampoline_route(
             #   endpoints connected to T1 and T2, and sender only has send-capacity with T1, while
             #   recipient only has recv-capacity with T2.
             singlehop_r_tags = [x for x in r_tags if len(x) == 1]
-            r_tag_chosen_for_e2e_trampoline = random.choice(singlehop_r_tags)[0]
-            pubkey, scid, feebase, feerate, cltv = r_tag_chosen_for_e2e_trampoline
-            is_legacy = not is_hardcoded_trampoline(pubkey)
-        # Temporary fix: until ACINQ uses a proper feature bit to detect Phoenix,
-        # they might try to open channels when payments fail. The ACINQ node does this
-        # if it is directly connected to the recipient but without enough sending capacity.
-        # They send a custom "pay-to-open-request", and wait 60+ sec for the recipient to respond.
-        # Effectively, they hold the HTLC for minutes before failing it.
-        # see: https://github.com/ACINQ/lightning-kmp/pull/237
-        if pubkey == TRAMPOLINE_NODES_MAINNET['ACINQ'].pubkey:
-            is_legacy = True
-            use_two_trampolines = False
-    # fee level
-    trampoline_fee_level = trampoline_fee_levels[trampoline_node_id]
-    if trampoline_fee_level < len(TRAMPOLINE_FEES):
-        params = TRAMPOLINE_FEES[trampoline_fee_level]
-    else:
-        raise NoPathFound()
-    # add optional second trampoline
-    trampoline2 = None
-    if is_legacy and use_two_trampolines:
-        trampoline2_list = list(trampolines_by_id().keys())
-        random.shuffle(trampoline2_list)
-        for node_id in trampoline2_list:
-            if node_id != trampoline_node_id:
-                trampoline2 = node_id
-                break
-    # node_features is only used to determine is_tlv
+            invoice_trampolines = [x[0][0] for x in singlehop_r_tags]
+            invoice_trampolines = set(invoice_trampolines)
+            if invoice_trampolines:
+                return False, invoice_trampolines
+    # if trampoline receiving is not supported or the forwarder is not known as a trampoline,
+    # we send a legacy payment
+    return True, set()
+
+
+PLACEHOLDER_FEE = None
+
+
+def _extend_trampoline_route(
+        route: List[TrampolineEdge],
+        *,
+        start_node: bytes | None = None,
+        end_node: bytes,
+        fee_info: tuple | None = None,
+):
+    """Extends the route and modifies it in place."""
+    if start_node is None:
+        assert route
+        start_node = route[-1].end_node
     trampoline_features = LnFeatures.VAR_ONION_OPT
-    # hop to trampoline
-    route = []
-    # trampoline hop
+    # get policy for *start_node*
+    # note: trampoline nodes are supposed to advertise their fee and cltv in node_update message.
+    #       However, in the temporary spec, they do not.
+    #       They also don't send their fee policy in the error message if we lowball the fee...
+    fee_base, fee_proportional, cltv_delta = fee_info if fee_info else (PLACEHOLDER_FEE, PLACEHOLDER_FEE, 576)
     route.append(
         TrampolineEdge(
-            start_node=my_pubkey,
-            end_node=trampoline_node_id,
-            fee_base_msat=params['fee_base_msat'],
-            fee_proportional_millionths=params['fee_proportional_millionths'],
-            cltv_expiry_delta=params['cltv_expiry_delta'],
+            start_node=start_node,
+            end_node=end_node,
+            fee_base_msat=fee_base,
+            fee_proportional_millionths=fee_proportional,
+            cltv_delta=cltv_delta,
             node_features=trampoline_features))
-    if trampoline2:
-        route.append(
-            TrampolineEdge(
-                start_node=trampoline_node_id,
-                end_node=trampoline2,
-                fee_base_msat=params['fee_base_msat'],
-                fee_proportional_millionths=params['fee_proportional_millionths'],
-                cltv_expiry_delta=params['cltv_expiry_delta'],
-                node_features=trampoline_features))
-    # add routing info
+
+
+def get_trampoline_budget(trampoline_fee_level: int, budget_msat: int) -> int:
+    # calculate budget_to_use, based on given max available "budget"
+    if trampoline_fee_level == 0:
+        return 0
+    else:
+        assert trampoline_fee_level > 0
+        MAX_LEVEL = 6
+        if trampoline_fee_level > MAX_LEVEL:
+            raise FeeBudgetExceeded("highest trampoline fee level reached")
+        return budget_msat // (2 ** (MAX_LEVEL - trampoline_fee_level))
+
+
+def _allocate_fee_budget_among_route(
+    route: Sequence[TrampolineEdge],
+    *,
+    usable_budget_msat: int,
+    amount_msat_for_dest: int,
+) -> int:
+    """
+    Assign trampoline base fee to PLACEHOLDER trampoline edges so the realized route fee stays
+    within the trampoline_fee_level's share of the payment budget (usable_budget_msat).
+
+    Let x be the placeholder base fee we solve for (equal for every placeholder edge).
+    Walking the route from destination back to source, every quantity is a linear function of x:
+        edge_fee(x)   = edge_fee_const   + edge_fee_coeff   * x
+        amt_in(x)     = amt_in_const     + amt_in_coeff     * x   # amount entering the edge
+        total_fee(x)  = total_fee_const  + total_fee_coeff  * x   # sum of edge_fee over route
+    The constraint total_fee(x) <= usable_budget_msat gives
+        x = (usable_budget_msat - total_fee_const) / total_fee_coeff
+    which we floor to an integer msat.
+    (note: the code is equivalent to the above description but has been simplified a bit)
+    """
+    placeholder_edges = [e for e in route[1:] if e.fee_base_msat == PLACEHOLDER_FEE]
+    known_edges =       [e for e in route[1:] if e.fee_base_msat != PLACEHOLDER_FEE]
+    if not placeholder_edges:
+        return 0
+
+    amt_in_const = Fraction(amount_msat_for_dest)
+    for edge in reversed(known_edges):  # only known_edges
+        amt_in_const += edge.fee_base_msat + amt_in_const * edge.fee_proportional_millionths / 1_000_000
+    budget_const = amt_in_const - amount_msat_for_dest
+    budget_remaining = Fraction(usable_budget_msat) - budget_const
+
+    amt_in_coeff = Fraction(0)
+    for edge in reversed(route[1:]):  # known_edges AND placeholder_edges
+        if edge.fee_base_msat == PLACEHOLDER_FEE:
+            amt_in_coeff += Fraction(1)
+        else:  # for a known-edge, allocate same small fee for each placeholder-edge later in path
+            amt_in_coeff += amt_in_coeff * edge.fee_proportional_millionths / 1_000_000
+
+    if budget_remaining <= 0 or amt_in_coeff <= 0:
+        placeholder_fee = 0
+    else:
+        placeholder_fee_exact = budget_remaining / amt_in_coeff
+        placeholder_fee = placeholder_fee_exact.numerator // placeholder_fee_exact.denominator  # floor
+    _logger.debug(f"_allocate_fee_along_route: {placeholder_fee=}, placeholders={len(placeholder_edges)}")
+    for edge in placeholder_edges:
+        edge.fee_base_msat = placeholder_fee
+        edge.fee_proportional_millionths = 0
+    return placeholder_fee
+
+
+def _choose_next_trampoline(
+    my_trampoline: bytes,
+    trampolines: Iterable[bytes],
+    failed_routes: Iterable[Sequence[str]],
+) -> bytes:
+    trampolines = set(trampolines)
+    if my_trampoline in trampolines:
+        trampolines.discard(my_trampoline)
+    for r in failed_routes:
+        if len(r) > 2:
+            t2 = bytes.fromhex(r[-1])
+            if t2 in trampolines:
+                trampolines.discard(t2)
+    if not trampolines:
+        raise NoPathFound('all routes have failed')
+    return random.choice(list(trampolines))
+
+
+def create_trampoline_route(
+        *,
+        amount_msat: int,
+        min_final_cltv_delta: int,
+        invoice_pubkey: bytes,
+        invoice_features: int,
+        my_pubkey: bytes,
+        my_trampoline: bytes,  # the first trampoline in the path; which we are directly connected to
+        r_tags,
+        trampoline_fee_level: int,
+        next_trampolines: dict,
+        failed_routes: Iterable[Sequence[str]],
+        budget: PaymentFeeBudget,
+) -> LNPaymentTRoute:
+    # we decide whether to convert to a legacy payment
+    is_legacy, invoice_trampolines = is_legacy_relay(invoice_features, r_tags)
+    # we can be in the invoice_trampolines e.g. if we have a direct channel with the recipient
+    invoice_trampolines.discard(my_pubkey)
+    _logger.debug(f"Creating trampoline route for invoice_pubkey={invoice_pubkey.hex()}, {is_legacy=}")
+
+    # we build a route of trampoline hops and extend the route list in place
+    route = []
+
+    # our first trampoline hop is decided by the channel we use
+    _extend_trampoline_route(
+        route, start_node=my_pubkey, end_node=my_trampoline, fee_info=(0, 0, 0)
+    )
+
+    next_trampolines.pop(my_pubkey, None)
+    next_trampolines_ids = list(next_trampolines.keys())
     if is_legacy:
-        invoice_routing_info = encode_routing_info(r_tags)
+        if next_trampolines:
+            trampoline_id = _choose_next_trampoline(my_trampoline, next_trampolines_ids, failed_routes)
+            _extend_trampoline_route(route, end_node=trampoline_id, fee_info = next_trampolines[trampoline_id])
+        # the last trampoline onion must contain routing hints for the last trampoline
+        # node to find the recipient
+        # Due to space constraints it is not guaranteed for all route hints to get included in the onion
+        invoice_routing_info: List[bytes] = encode_routing_info(r_tags)
+        assert invoice_routing_info == encode_routing_info(decode_routing_info(b''.join(invoice_routing_info)))
+        # lnwire invoice_features for trampoline is u64
+        invoice_features = invoice_features & 0xffffffffffffffff
         route[-1].invoice_routing_info = invoice_routing_info
         route[-1].invoice_features = invoice_features
         route[-1].outgoing_node_id = invoice_pubkey
-    else:  # end-to-end trampoline
-        if r_tag_chosen_for_e2e_trampoline:
-            pubkey, scid, feebase, feerate, cltv = r_tag_chosen_for_e2e_trampoline
-            if route[-1].end_node != pubkey:
-                route.append(
-                    TrampolineEdge(
-                        start_node=route[-1].end_node,
-                        end_node=pubkey,
-                        fee_base_msat=feebase,
-                        fee_proportional_millionths=feerate,
-                        cltv_expiry_delta=cltv,
-                        node_features=trampoline_features))
+    else:
+        next_trampoline = my_trampoline
+        # maybe add second trampoline
+        if next_trampolines and next_trampoline not in invoice_trampolines:
+            next_trampoline = _choose_next_trampoline(next_trampoline, next_trampolines_ids, failed_routes)
+            _extend_trampoline_route(route, end_node=next_trampoline, fee_info=next_trampolines[next_trampoline])
+        # maybe add invoice trampoline
+        if invoice_trampolines and next_trampoline not in invoice_trampolines:
+            invoice_trampoline = _choose_next_trampoline(next_trampoline, invoice_trampolines, failed_routes)
+            _extend_trampoline_route(route, end_node=invoice_trampoline)
 
-    # Final edge (not part of the route if payment is legacy, but eclair requires an encrypted blob)
-    route.append(
-        TrampolineEdge(
-            start_node=route[-1].end_node,
-            end_node=invoice_pubkey,
-            fee_base_msat=0,
-            fee_proportional_millionths=0,
-            cltv_expiry_delta=0,
-            node_features=trampoline_features))
+    # Add final edge. note: eclair requires an encrypted t-onion blob even in legacy case.
+    # Also needed for fees for last TF!
+    if route[-1].end_node != invoice_pubkey:
+        _extend_trampoline_route(route, end_node=invoice_pubkey)
+
+    # replace placeholder fees in route
+    usable_budget_msat = get_trampoline_budget(trampoline_fee_level, budget.fee_msat)
+    _logger.debug(f"create_trampoline_route: {trampoline_fee_level=}, {usable_budget_msat=}")
+    _allocate_fee_budget_among_route(
+        route,
+        usable_budget_msat=usable_budget_msat,
+        amount_msat_for_dest=amount_msat,
+    )
+
     # check that we can pay amount and fees
-    for edge in route[::-1]:
-        amount_msat += edge.fee_for_edge(amount_msat)
-    if not is_route_sane_to_use(route, amount_msat, min_cltv_expiry):
-        raise NoPathFound()
-    _logger.info(f'created route with trampoline: fee_level={trampoline_fee_level}, is legacy: {is_legacy}')
-    _logger.info(f'first trampoline: {trampoline_node_id.hex()}')
-    _logger.info(f'second trampoline: {trampoline2.hex() if trampoline2 else None}')
-    _logger.info(f'params: {params}')
+    if not is_route_within_budget(
+        route=route,
+        budget=budget,
+        amount_msat_for_dest=amount_msat,
+        cltv_delta_for_dest=min_final_cltv_delta,
+    ):
+        raise FeeBudgetExceeded(f"route exceeds budget: budget: {budget}")
     return route
 
 
-def create_trampoline_onion(*, route, amount_msat, final_cltv, total_msat, payment_hash, payment_secret):
+def create_trampoline_onion(
+    *,
+    route: LNPaymentTRoute,
+    amount_msat: int,
+    final_cltv_abs: int,
+    total_msat: int,
+    payment_hash: bytes,
+    payment_secret: bytes,
+) -> Tuple[OnionPacket, int, int]:
     # all edges are trampoline
-    hops_data, amount_msat, cltv = calc_hops_data_for_payment(
+    hops_data, amount_msat, cltv_abs = calc_hops_data_for_payment(
         route,
         amount_msat,
-        final_cltv,
+        final_cltv_abs=final_cltv_abs,
         total_msat=total_msat,
         payment_secret=payment_secret)
     # detect trampoline hops.
     payment_path_pubkeys = [x.node_id for x in route]
     num_hops = len(payment_path_pubkeys)
+    routing_info_payload_index: Optional[int] = None
     for i in range(num_hops):
         route_edge = route[i]
         assert route_edge.is_trampoline()
-        payload = hops_data[i].payload
+        payload = dict(hops_data[i].payload)
         if i < num_hops - 1:
             payload.pop('short_channel_id')
             next_edge = route[i+1]
             assert next_edge.is_trampoline()
-            hops_data[i].payload["outgoing_node_id"] = {"outgoing_node_id":next_edge.node_id}
+            payload["outgoing_node_id"] = {"outgoing_node_id": next_edge.node_id}
         # only for final
         if i == num_hops - 1:
             payload["payment_data"] = {
-                "payment_secret":payment_secret,
+                "payment_secret": payment_secret,
                 "total_msat": total_msat
             }
         # legacy
         if i == num_hops - 2 and route_edge.invoice_features:
-            payload["invoice_features"] = {"invoice_features":route_edge.invoice_features}
-            payload["invoice_routing_info"] = {"invoice_routing_info":route_edge.invoice_routing_info}
+            payload["invoice_features"] = {"invoice_features": route_edge.invoice_features}
+            routing_info_payload_index = i
             payload["payment_data"] = {
-                "payment_secret":payment_secret,
+                "payment_secret": payment_secret,
                 "total_msat": total_msat
             }
-        _logger.info(f'payload {i} {payload}')
-    trampoline_session_key = os.urandom(32)
+        hops_data[i] = dataclasses.replace(hops_data[i], payload=payload)
+
+    if (index := routing_info_payload_index) is not None:
+        # fill the remaining payload space with available routing hints (r_tags)
+        payload = dict(hops_data[index].payload)
+        # try different r_tag order on each attempt
+        invoice_routing_info = random_shuffled_copy(route[index].invoice_routing_info)
+        remaining_payload_space = TRAMPOLINE_HOPS_MAX_DATA_SIZE - sum(len(hop.to_bytes()) for hop in hops_data)
+        routing_info_to_use = []
+        for encoded_r_tag in invoice_routing_info:
+            if remaining_payload_space < 50:
+                break  # no r_tag will fit here anymore
+            r_tag_size = len(encoded_r_tag)
+            if r_tag_size > remaining_payload_space:
+                continue
+            routing_info_to_use.append(encoded_r_tag)
+            remaining_payload_space -= r_tag_size
+        # add the chosen r_tags to the payload
+        payload["invoice_routing_info"] = {"invoice_routing_info": b''.join(routing_info_to_use)}
+        hops_data[index] = dataclasses.replace(hops_data[index], payload=payload)
+        _logger.debug(f"Using {len(routing_info_to_use)} of {len(invoice_routing_info)} r_tags")
+
+    trampoline_session_key = crandom.get_rand_bytes(32)
     trampoline_onion = new_onion_packet(payment_path_pubkeys, trampoline_session_key, hops_data, associated_data=payment_hash, trampoline=True)
-    return trampoline_onion, amount_msat, cltv
+    trampoline_onion = dataclasses.replace(
+        trampoline_onion,
+        _debug_hops_data=hops_data,
+        _debug_route=route,
+    )
+    return trampoline_onion, amount_msat, cltv_abs
 
 
 def create_trampoline_route_and_onion(
         *,
-        amount_msat,
-        total_msat,
-        min_cltv_expiry,
-        invoice_pubkey,
+        amount_msat: int,  # that final receiver gets
+        total_msat: int,
+        min_final_cltv_delta: int,
+        invoice_pubkey: bytes,
         invoice_features,
         my_pubkey: bytes,
-        node_id,
+        node_id: bytes,
         r_tags,
-        payment_hash,
-        payment_secret,
-        local_height:int,
-        trampoline_fee_levels: DefaultDict[bytes, int],
-        use_two_trampolines: bool):
+        payment_hash: bytes,
+        payment_secret: bytes,
+        local_height: int,
+        trampoline_fee_level: int,
+        next_trampolines: dict,
+        failed_routes: Iterable[Sequence[str]],
+        budget: PaymentFeeBudget,
+) -> Tuple[LNPaymentTRoute, OnionPacket, int, int]:
     # create route for the trampoline_onion
     trampoline_route = create_trampoline_route(
         amount_msat=amount_msat,
-        min_cltv_expiry=min_cltv_expiry,
+        min_final_cltv_delta=min_final_cltv_delta,
         my_pubkey=my_pubkey,
         invoice_pubkey=invoice_pubkey,
         invoice_features=invoice_features,
-        trampoline_node_id=node_id,
+        my_trampoline=node_id,
         r_tags=r_tags,
-        trampoline_fee_levels=trampoline_fee_levels,
-        use_two_trampolines=use_two_trampolines)
+        trampoline_fee_level=trampoline_fee_level,
+        next_trampolines=next_trampolines,
+        failed_routes=failed_routes,
+        budget=budget,
+    )
     # compute onion and fees
-    final_cltv = local_height + min_cltv_expiry
-    trampoline_onion, amount_with_fees, bucket_cltv = create_trampoline_onion(
+    final_cltv_abs = local_height + min_final_cltv_delta
+    trampoline_onion, amount_with_fees, bucket_cltv_abs = create_trampoline_onion(
         route=trampoline_route,
         amount_msat=amount_msat,
-        final_cltv=final_cltv,
+        final_cltv_abs=final_cltv_abs,
         total_msat=total_msat,
         payment_hash=payment_hash,
         payment_secret=payment_secret)
-    bucket_cltv_delta = bucket_cltv - local_height
-    bucket_cltv_delta += trampoline_route[0].cltv_expiry_delta
-    # trampoline fee for this very trampoline
-    trampoline_fee = trampoline_route[0].fee_for_edge(amount_with_fees)
-    amount_with_fees += trampoline_fee
-    return trampoline_onion, amount_with_fees, bucket_cltv_delta
+    bucket_cltv_delta = bucket_cltv_abs - local_height
+    return trampoline_route, trampoline_onion, amount_with_fees, bucket_cltv_delta

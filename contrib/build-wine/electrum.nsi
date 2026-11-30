@@ -7,8 +7,8 @@
 ;Variables
 
   !define PRODUCT_NAME "Electrum"
-  !define PRODUCT_WEB_SITE "https://github.com/OleksandrAAA/ChessCoin-electrum"
-  !define PRODUCT_PUBLISHER "Electrum Technologies GmbH"
+  !define PRODUCT_WEB_SITE "https://github.com/ChessCoin032/ChessCoin032-Electrum-Clients"
+  !define PRODUCT_PUBLISHER "ChessCoin032"
   !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 
 ;--------------------------------
@@ -19,7 +19,7 @@
   OutFile "dist/electrum-setup.exe"
 
   ;Default installation folder
-  InstallDir "$PROGRAMFILES\${PRODUCT_NAME}"
+  InstallDir "$PROGRAMFILES64\${PRODUCT_NAME}"
 
   ;Get installation folder from registry if available
   InstallDirRegKey HKCU "Software\${PRODUCT_NAME}" ""
@@ -72,7 +72,7 @@
   !define MUI_ABORTWARNING
   !define MUI_ABORTWARNING_TEXT "Are you sure you wish to abort the installation of ${PRODUCT_NAME}?"
 
-  !define MUI_ICON "c:\electrum\electrum\gui\icons\electrum.ico"
+  !define MUI_ICON "..\..\electrum\gui\icons\electrum.ico"
 
 ;--------------------------------
 ;Pages
@@ -88,6 +88,55 @@
   !insertmacro MUI_LANGUAGE "English"
 
 ;--------------------------------
+;Functions
+
+!macro CreateEnsureNotRunning prefix operation
+
+Function ${prefix}EnsureNotRunning
+  ; pop the directory to check from the stack into $R0
+  Pop $R0
+  ; if the dir at $R0 doesn't exist, jump to nodir
+  IfFileExists "$R0" 0 nodir
+    ; Find all .exe files in the directory, $1 is the handle, $2 is the filename
+    FindFirst $1 $2 "$R0\*.exe"
+    IfErrors noexe 0
+
+    checkloop:
+    ; Skip checking the uninstaller if we are the uninstaller to avoid locking the uninstaller itself
+    !if "${prefix}" == "un."
+        StrCmp $2 "Uninstall.exe" skipfile 0
+    !endif
+
+    ; Check if we can append to the .exe file. If we can't that means it is still running.
+    retryopen:
+    FileOpen $0 "$R0\$2" a
+    IfErrors 0 closeexe
+      MessageBox MB_RETRYCANCEL "Can not ${operation} because $2 is still running. Close it and retry." /SD IDCANCEL IDRETRY retryopen
+      FindClose $1
+      Abort
+    closeexe:
+    FileClose $0
+
+    skipfile:
+    ; Find next .exe file
+    FindNext $1 $2
+    IfErrors done 0
+    Goto checkloop
+
+    done:
+    FindClose $1
+
+  noexe:
+  nodir:
+FunctionEnd
+
+!macroend
+
+; The function has to be created twice, once for the installer and once for the uninstaller
+!insertmacro CreateEnsureNotRunning "" "install"
+!insertmacro CreateEnsureNotRunning "un." "uninstall"
+
+;--------------------------------
 ;Installer Sections
 
 ;Check if we have Administrator rights
@@ -99,6 +148,14 @@ Function .onInit
 		SetErrorLevel 740 ;ERROR_ELEVATION_REQUIRED
 		Quit
 	${EndIf}
+
+  ; Check if already installed and ensure the process is not running if it is
+  ReadRegStr $R0 HKCU "Software\${PRODUCT_NAME}" ""
+  IfErrors noinstdir 0
+    Push $R0
+    Call EnsureNotRunning
+  noinstdir:
+  ClearErrors
 FunctionEnd
 
 Section
@@ -111,7 +168,7 @@ Section
 
   ;Files to pack into the installer
   File /r "dist\electrum\*.*"
-  File "c:\electrum\electrum\gui\icons\electrum.ico"
+  File "..\..\electrum\gui\icons\electrum.ico"
 
   ;Store installation folder
   WriteRegStr HKCU "Software\${PRODUCT_NAME}" "" $INSTDIR
@@ -129,10 +186,9 @@ Section
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
   CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\electrum-${PRODUCT_VERSION}.exe" "" "$INSTDIR\electrum-${PRODUCT_VERSION}.exe" 0
-  CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME} Testnet.lnk" "$INSTDIR\electrum-${PRODUCT_VERSION}.exe" "--testnet" "$INSTDIR\electrum-${PRODUCT_VERSION}.exe" 0
 
 
-  ;Links chesscoin: URI's to Electrum
+  ;Links chesscoin: URIs to ChessCoin Electrum
   WriteRegStr HKCU "Software\Classes\chesscoin" "" "URL:chesscoin Protocol"
   WriteRegStr HKCU "Software\Classes\chesscoin" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\chesscoin" "DefaultIcon" "$\"$INSTDIR\electrum.ico, 0$\""
@@ -171,3 +227,9 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\${PRODUCT_NAME}"
   DeleteRegKey HKCU "${PRODUCT_UNINST_KEY}"
 SectionEnd
+
+Function UN.onInit
+  ; Ensure the process is not running in the uninstallation directory
+  Push $INSTDIR
+  Call un.EnsureNotRunning
+FunctionEnd

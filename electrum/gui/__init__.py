@@ -4,11 +4,10 @@
 
 # Notifications about network events are sent to the GUI by using network.register_callback()
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping, Optional
 
 if TYPE_CHECKING:
     from . import qt
-    from . import kivy
     from electrum.simple_config import SimpleConfig
     from electrum.daemon import Daemon
     from electrum.plugin import Plugins
@@ -28,3 +27,7 @@ class BaseElectrumGui:
         This method must be thread-safe.
         """
         pass
+
+    @classmethod
+    def version_info(cls) -> Mapping[str, Optional[str]]:
+        return {}

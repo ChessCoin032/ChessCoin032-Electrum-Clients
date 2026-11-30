@@ -1,22 +1,20 @@
 # If you want Electrum to appear in a Linux app launcher ("start menu"), install this by doing:
 # sudo desktop-file-install electrum.desktop
+# Note: This assumes $HOME/.local/bin is in your $PATH
 
 [Desktop Entry]
-Comment=Lightweight Bitcoin Client
-Exec=sh -c "PATH=\"\\$HOME/.local/bin:\\$PATH\"; electrum %u"
-GenericName[en_US]=Chesscoin Wallet
-GenericName=Chesscoin Wallet
+Comment=ChessCoin Electrum Wallet
+Exec=electrum %u
+GenericName[en_US]=ChessCoin Wallet
+GenericName=ChessCoin Wallet
 Icon=electrum
-Name[en_US]=Chesscoin Electrum Wallet
-Name=Chesscoin Electrum Wallet
+Name[en_US]=ChessCoin Electrum
+Name=ChessCoin Electrum
 Categories=Finance;Network;
 StartupNotify=true
 StartupWMClass=electrum
 Terminal=false
 Type=Application
-MimeType=x-scheme-handler/chesscoin;x-scheme-handler/lightning;
-Actions=Testnet;
+MimeType=x-scheme-handler/chesscoin;
+Keywords=crypto;currency;CHESS;chesscoin
 
-[Desktop Action Testnet]
-Exec=sh -c "PATH=\"\\$HOME/.local/bin:\\$PATH\"; electrum --testnet %u"
-Name=Testnet mode
